@@ -49,6 +49,11 @@ Input:
                                         # pvl_feature_extractor.LL_THRESHOLDS (null disables a
                                         # class). Motif rows below threshold and NOISE rows
                                         # are dropped. Also applies in extend mode.
+            "drop_noise": true,         # optional, default true -- false keeps NOISE rows in
+                                        # the combined pvl db/csv. Every recording's own
+                                        # motif_hits.csv keeps all hits (with classification,
+                                        # classification_confidence and mean_llr_score) either
+                                        # way. Also applies in extend mode.
             "gap_dwell_frames": 10000,  # optional, default: find's own (100). Expected background
                                         # gap between hits in frames; log2(1/gap_dwell_frames) is
                                         # charged once per hit, so raising it merges fragmented
@@ -62,7 +67,11 @@ Input:
                                         # (BAKED_L2_DIRS) and keeps a separate embeddings cache
                                         # and extend state folder per model, since embeddings
                                         # from different models can't be mixed. Also applies in
-                                        # extend mode.
+                                        # extend mode. Each model can bring its own defaults
+                                        # for the other inputs (EMBEDDING_MODEL_JOB_DEFAULTS --
+                                        # gemma_rate1's tuned find/extend settings) and its
+                                        # own noise recording (NOISE_WAVS); inputs the job
+                                        # sets itself still win.
         }
     }
 
@@ -297,7 +306,19 @@ from lib_phmm.config import EMBEDDING_MODELS, DEFAULT_EMBEDDING_MODEL
 MOTIF_DISCOVERY_SCRIPT = "/app/motif_discovery.py"
 ANNOTATE_SCRIPT = "/app/annotate.py"
 APP_DIR = "/app"
-NOISE_WAV_PATH = "/app/assets/naive_noise.wav"
+NAIVE_NOISE_WAV_PATH = "/app/assets/naive_noise.wav"
+# --noise-wav per embedding model (naive_noise.wav where not listed).
+# gemma_rate1 was tuned with the camera noise collection (noise_concat.wav,
+# 284 regions from 11 cameras): on held-out recordings it left far fewer
+# background frames inside hits than naive_noise.wav
+# (analysis_notebooks/ProfileHmmEndToEndTuning.ipynb).
+NOISE_WAVS = {
+    "gemma_rate1": "/app/assets/noise_concat.wav",
+}
+
+
+def noise_wav_path(embedding_model):
+    return NOISE_WAVS.get(embedding_model, NAIVE_NOISE_WAV_PATH)
 
 # One baked L2 model + candidates.pkl + training_metadata.json per embedding
 # model -- an HMM/candidate pool only makes sense in the embedding space it
@@ -308,8 +329,35 @@ BAKED_L2_DIRS = {
     "whisper": "/app/motif/l2",
     "gemma_noiseaug": "/app/motif/l2_gemma_noiseaug",
     "gemma_noiseaug_hr": "/app/motif/l2_gemma_noiseaug_hr",
+    "gemma_rate1": "/app/motif/l2_gemma_rate1",
 }
 assert set(BAKED_L2_DIRS) == set(EMBEDDING_MODELS)
+
+# Job-input defaults per embedding model, applied under whatever the job
+# itself sets (see handler()). gemma_rate1's come from
+# analysis_notebooks/ProfileHmmEndToEndTuning.ipynb: its embeddings are unit
+# length, so the variance floor is 1e-3 instead of 0.1; the DTW band follows
+# the diagonal (rel band 0.1); find uses the camera noise with up to 32
+# components; the llr thresholds suit that floor's llr scale.
+# Its baked phmm_l2.pkl was trained with these same training settings.
+EMBEDDING_MODEL_JOB_DEFAULTS = {
+    "gemma_rate1": {
+        "noise_components": 32,
+        "gap_dwell_frames": 10000,
+        "repeat_prob": 0.999,
+        "require_full_match": True,
+        "ll_thresholds": {"WHISTLE": 10, "BURST": 10, "ECHO": 10},
+        "viterbi_smoothing": True,
+        "min_region_frames": 10,
+        "all_medoids": True,
+        "submodel_construction": "all_exemplar_construction",
+        "dtw_warping_band": 2,
+        "dtw_norm": "path",
+        "dtw_rel_band": 0.1,
+        "dtw_length_penalty": 0.0,
+        "var_floor": 0.001,
+    },
+}
 BAKED_MODEL_NAME = "phmm_l2.pkl"
 BAKED_CANDIDATES_NAME = "candidates.pkl"
 TRAINING_METADATA_NAME = "training_metadata.json"
@@ -681,11 +729,11 @@ def convert_to_mono_first_channel(input_path, output_path):
         raise RuntimeError(f"ffmpeg mono conversion failed for {input_path}:\n{result.stderr}")
 
 
-def run_find(wav_path, output_path, model_path, noise_components, noise_var_scale, hit_gap_seconds,
+def run_find(wav_path, output_path, model_path, noise_wav, noise_components, noise_var_scale, hit_gap_seconds,
              require_full_match=False, gap_dwell_frames=None, repeat_prob=None):
     """
-    Run motif_discovery.py find for one wav file against a model + the
-    packaged noise recording, streaming its output live. cwd=APP_DIR because
+    Run motif_discovery.py find for one wav file against a model + a
+    packaged noise recording (noise_wav_path()), streaming its output live. cwd=APP_DIR because
     CONFIG['checkpoint_path'] (lib_phmm/config.py) is a path relative to cwd,
     not to motif_discovery.py's location.
 
@@ -704,7 +752,7 @@ def run_find(wav_path, output_path, model_path, noise_components, noise_var_scal
     cmd = [
         'python', '-u', MOTIF_DISCOVERY_SCRIPT, 'find',
         model_path, wav_path, output_path,
-        '--noise-wav', NOISE_WAV_PATH,
+        '--noise-wav', noise_wav,
         '--noise-components', str(noise_components),
         '--noise-bayesian',
         '--noise-var-scale', str(noise_var_scale),
@@ -769,7 +817,7 @@ HOTCODED_NAME = "hotcoded.out"
 HOTCODING_META_NAME = "hotcoding_meta.json"
 
 
-def build_and_upload_pvl_db(service, results, run_output_folder_id, ll_thresholds=None):
+def build_and_upload_pvl_db(service, results, run_output_folder_id, ll_thresholds=None, drop_noise=True):
     """
     Best-effort, called once at the end of a find/extend job (see handler()/
     handle_extend()): pull every ANNOTATED_CSV_NAME this job actually
@@ -783,7 +831,10 @@ def build_and_upload_pvl_db(service, results, run_output_folder_id, ll_threshold
     not an error, since find/extend's own results are unaffected either way.
 
     ll_thresholds overrides pvl_feature_extractor.LL_THRESHOLDS per
-    classification (see filter_rows() there).
+    classification, and drop_noise=False keeps rows whose classification is
+    NOISE (see filter_rows() there). Only this combined db/csv is filtered;
+    every recording's own motif_hits.csv/annotated_motif_hits.csv keeps all
+    hits.
 
     add_path() only ever needs each recording's filename (never its audio
     content) for the audio_path column, so this reconstructs that mapping
@@ -823,7 +874,8 @@ def build_and_upload_pvl_db(service, results, run_output_folder_id, ll_threshold
 
         print(f"\nBuilding combined pvl db/csv from {len(local_paths)} {ANNOTATED_CSV_NAME} file(s)")
         dataframes = [pvl_feature_extractor.add_path(pd.read_csv(f), f, audio_map) for f in local_paths]
-        df = pvl_feature_extractor.clean(pd.concat(dataframes).reset_index(), ll_thresholds)
+        df = pvl_feature_extractor.clean(pd.concat(dataframes).reset_index(), ll_thresholds,
+                                         drop_noise)
         df = pvl_feature_extractor.context_features(df)
         df = pvl_feature_extractor.actors_features(df)
 
@@ -1268,7 +1320,7 @@ def process_one_file(service, file_info, run_output_folder_id, embedding_model, 
 
         print(f"  Running find: {name}")
         run_find(mono_path, output_path, os.path.join(BAKED_L2_DIRS[embedding_model], BAKED_MODEL_NAME),
-                 noise_components, noise_var_scale, hit_gap_seconds,
+                 noise_wav_path(embedding_model), noise_components, noise_var_scale, hit_gap_seconds,
                  require_full_match=require_full_match, gap_dwell_frames=gap_dwell_frames,
                  repeat_prob=repeat_prob)
 
@@ -1437,6 +1489,7 @@ def handle_extend(job_input):
     variance = SUBMODEL_CONSTRUCTION_MODES[submodel_construction]
     try:
         ll_thresholds = _parse_ll_thresholds(job_input.get('ll_thresholds'))
+        drop_noise = bool(job_input.get('drop_noise', True))
         gap_dwell_frames, repeat_prob = _parse_search_transitions(job_input)
     except (TypeError, ValueError) as e:
         return {"error": str(e)}
@@ -1701,7 +1754,8 @@ def handle_extend(job_input):
                     restore_noise_embeddings(e["output_path"], embedding_model, service, embeddings_cache_folder_id)
 
                     print(f"  Running find: {name}")
-                    run_find(e["mono_path"], e["output_path"], model_local, noise_components, noise_var_scale,
+                    run_find(e["mono_path"], e["output_path"], model_local, noise_wav_path(embedding_model),
+                             noise_components, noise_var_scale,
                              hit_gap_seconds, require_full_match=require_full_match,
                              gap_dwell_frames=gap_dwell_frames, repeat_prob=repeat_prob)
 
@@ -1728,7 +1782,7 @@ def handle_extend(job_input):
                     results.append({"name": name, "status": "error", "error": str(err)})
 
             stages_completed.append("find")
-            build_and_upload_pvl_db(service, results, run_output_folder_id, ll_thresholds)
+            build_and_upload_pvl_db(service, results, run_output_folder_id, ll_thresholds, drop_noise)
             return {
                 "status": "success",
                 "stage": "find",
@@ -1752,6 +1806,8 @@ def handle_extend(job_input):
 def handler(job):
     """RunPod serverless handler function."""
     job_input = job.get('input', {})
+    embedding_model = job_input.get('embedding_model', DEFAULT_EMBEDDING_MODEL)
+    job_input = {**EMBEDDING_MODEL_JOB_DEFAULTS.get(embedding_model, {}), **job_input}
 
     # "extend" is a separate, staged pipeline (see handle_extend()'s
     # docstring) -- everything below this dispatch is the original `find`
@@ -1792,6 +1848,7 @@ def handler(job):
     pvl_file_id = job_input.get('pvl_file_id')
     try:
         ll_thresholds = _parse_ll_thresholds(job_input.get('ll_thresholds'))
+        drop_noise = bool(job_input.get('drop_noise', True))
         gap_dwell_frames, repeat_prob = _parse_search_transitions(job_input)
     except (TypeError, ValueError) as e:
         return {"error": str(e)}
@@ -1881,7 +1938,7 @@ def handler(job):
         files_processed = sum(1 for r in results if r["status"] == "success")
         files_failed = sum(1 for r in results if r["status"] == "error")
 
-        build_and_upload_pvl_db(service, results, run_output_folder_id, ll_thresholds)
+        build_and_upload_pvl_db(service, results, run_output_folder_id, ll_thresholds, drop_noise)
 
         return {
             "status": "success",
