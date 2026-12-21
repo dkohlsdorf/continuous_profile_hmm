@@ -25,5 +25,18 @@ EMBEDDING_MODELS = {
     "whisper": CONFIG["checkpoint_path"],
     "gemma_noiseaug": "model/wdp-embeddinggemma2-decoder_extended_balanced_noiseaug",
     "gemma_noiseaug_hr": "model/wdp-embeddinggemma2-decoder_extended_balanced_noiseaug_hr",
+    "gemma_rate1": "model/wdp-embeddinggemma2-hp1k_balanced_noisecam_fixes_rate1",
 }
 DEFAULT_EMBEDDING_MODEL = "whisper"
+
+# (highpass_hz, lowpass_hz) each model's audio is filtered with before
+# embedding, None = no filter on that side; models not listed use the
+# CONFIG band. The hp1k models were trained on 44.1 kHz audio with a 1 kHz
+# highpass only (their wdp-heads.pt config["filter"]).
+EMBEDDING_BANDS = {
+    "gemma_rate1": (1000, None),
+}
+
+
+def embedding_band(name):
+    return EMBEDDING_BANDS.get(name, (CONFIG["min_frequency_hz"], CONFIG["max_frequency_hz"]))

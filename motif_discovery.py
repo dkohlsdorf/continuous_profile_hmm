@@ -132,11 +132,11 @@ from joblib import Parallel, delayed
 # outside it, e.g. locally.
 torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
 
-from lib_phmm.config import CONFIG, EMBEDDING_MODELS, DEFAULT_EMBEDDING_MODEL
+from lib_phmm.config import CONFIG, EMBEDDING_MODELS, DEFAULT_EMBEDDING_MODEL, embedding_band
 from lib_phmm.model import load_embedding_model
 from lib_phmm.signals import load_filtered_waveform, process, classify, class_probabilities, LABEL_MAP
 from lib_phmm import viterbi_smoothing
-from lib_phmm.phmm_utils import sweep_one_state_count, score_all_as_submodels, make_hmm, decode_all, best_fit, dwell_to_prior_mean, filter_candidates_by_medoid, cap_members, VARIANCE_MODES
+from lib_phmm.phmm_utils import sweep_one_state_count, score_all_as_submodels, make_hmm, decode_all, best_fit, dwell_to_prior_mean, filter_candidates_by_medoid, cap_members, VARIANCE_MODES, VAR_FLOOR
 from lib_phmm.metrics import build_msa_from_paths, compute_all_metrics, metrics_to_dataframe
 import lib_phmm.profile_hmm as phmm
 
@@ -193,7 +193,7 @@ def load_candidates(csv_path, wav_path, model, processor, verbose=False, log_eve
     so this loop is comparatively slow per item and worth a tighter
     default log interval than decode_all()'s.
     """
-    waveform, sr = load_filtered_waveform(wav_path)
+    waveform, sr = load_filtered_waveform(wav_path, model.band)
     spans = filtered_spans(csv_path, waveform.shape[1])
     n_rows = len(spans)
 
@@ -325,7 +325,7 @@ def embed_and_cache(wav_path, output_path, embedding_model, verbose=False, targe
 
 
 def sweep(candidates, max_match=MAX_MATCH, min_match_states=MIN_STATES, flank_dwell_frames=None,
-          flank_alpha=500.0, require_full_match=False, construction=None):
+          flank_alpha=500.0, require_full_match=False, construction=None, var_floor=VAR_FLOOR):
     """
     max_match caps how many sub-models sweep_one_state_count() may
     greedily add (BIC then picks how many of those to actually keep).
@@ -360,14 +360,15 @@ def sweep(candidates, max_match=MAX_MATCH, min_match_states=MIN_STATES, flank_dw
     nested_results = Parallel(n_jobs=min(MAX_STATES - min_match_states, os.cpu_count()), backend="loky", verbose=10)(
         delayed(sweep_one_state_count)(n_match_states, candidates, max_match, D, n_frames_total,
                                         flank_dwell_frames=flank_dwell_frames, flank_alpha=flank_alpha,
-                                        require_full_match=require_full_match, **(construction or {}))
+                                        require_full_match=require_full_match, var_floor=var_floor,
+                                        **(construction or {}))
         for n_match_states in range(min_match_states, MAX_STATES)
     )
     return [r for sublist in nested_results for r in sublist]
 
 
 def sweep_all_medoids(candidates, min_match_states=MIN_STATES, flank_dwell_frames=None, flank_alpha=500.0,
-                       require_full_match=False, construction=None):
+                       require_full_match=False, construction=None, var_floor=VAR_FLOOR):
     """
     --all-medoids counterpart to sweep(): every filtered candidate
     becomes a sub-model unconditionally (score_all_as_submodels()), so
@@ -388,7 +389,8 @@ def sweep_all_medoids(candidates, min_match_states=MIN_STATES, flank_dwell_frame
     return Parallel(n_jobs=min(MAX_STATES - min_match_states, os.cpu_count()), backend="loky", verbose=10)(
         delayed(score_all_as_submodels)(n_match_states, candidates, D, n_frames_total,
                                          flank_dwell_frames=flank_dwell_frames, flank_alpha=flank_alpha,
-                                         require_full_match=require_full_match, **(construction or {}))
+                                         require_full_match=require_full_match, var_floor=var_floor,
+                                         **(construction or {}))
         for n_match_states in range(min_match_states, MAX_STATES)
     )
 
@@ -415,7 +417,7 @@ def assign_submodels(paths, n_states):
 
 
 def write_submodel_audio(wav_path, spans, submodel_ids, n_models, output_path, suffix="",
-                          gap_seconds=0.0, target_sample_rate=None):
+                          gap_seconds=0.0, target_sample_rate=None, band=None):
     """
     One submodel_<n><suffix>.wav per sub-model id: the raw audio of
     every (span, submodel_id) pair assigned to it, concatenated back to
@@ -439,7 +441,7 @@ def write_submodel_audio(wav_path, spans, submodel_ids, n_models, output_path, s
     source rate here would slice at offsets scaled by the rate ratio and
     export the wrong audio.
     """
-    waveform, sr = load_waveform_at(wav_path, target_sample_rate)
+    waveform, sr = load_waveform_at(wav_path, target_sample_rate, band)
     n_samples = waveform.shape[1]
     gap_samples = int(round(gap_seconds * sr))
     gap = torch.zeros((waveform.shape[0], gap_samples)) if gap_samples > 0 else None
@@ -538,7 +540,7 @@ def load_training_sample_rate(model_path):
         return None
 
 
-def load_waveform_at(wav_path, target_sample_rate=None):
+def load_waveform_at(wav_path, target_sample_rate=None, band=None):
     """
     load_filtered_waveform() plus an optional resample to
     target_sample_rate, returning (waveform, effective_sample_rate).
@@ -549,7 +551,7 @@ def load_waveform_at(wav_path, target_sample_rate=None):
     band-pass is fine: the filter's corners are specified in Hz and were
     applied correctly at the source rate.
     """
-    waveform, sr = load_filtered_waveform(wav_path)
+    waveform, sr = load_filtered_waveform(wav_path, band)
     if target_sample_rate is not None and sr != target_sample_rate:
         waveform = torchaudio.functional.resample(waveform, sr, target_sample_rate)
         sr = target_sample_rate
@@ -583,7 +585,7 @@ def embed_full_file(wav_path, model, processor, verbose=False, log_every=None, t
     meant re-running the model over its audio all over again. Capturing
     them alongside embeddings on this same pass costs nothing extra.
     """
-    waveform, sr = load_waveform_at(wav_path, target_sample_rate)
+    waveform, sr = load_waveform_at(wav_path, target_sample_rate, model.band)
     step_samples = CONFIG['window_size_samples'] // CONFIG['step_denominator']
     n_expected = -(-waveform.shape[1] // step_samples)  # ceil division
 
@@ -720,14 +722,13 @@ def fit_model_from_candidates(candidates, args):
     """
     DTW-filter + BIC-sweep discovery path shared by `train` (its "no
     cached model" branch) and `train-candidates` (always runs this):
-    filter_candidates_by_medoid() -> sweep()/sweep_all_medoids() -> make_hmm()
-    on the winning trial.
+    dtw_filter_candidates() then fit_filtered_candidates().
 
     Returns (hmm, n_states, n_models, best, flank_dwell_frames, n_filtered).
     Reads dtw_warping_band/dtw_epochs/dtw_restarts/dtw_density_tolerance/dtw_norm/dtw_zscore/
-    dtw_max_candidates/dtw_seed/
+    dtw_max_candidates/dtw_seed/dtw_rel_band/dtw_length_penalty/
     all_medoids/max_match/min_match_states/flank_dwell_frames/flank_alpha/
-    require_full_match/variance/max_members/shrinkage off of args --
+    require_full_match/variance/max_members/shrinkage/var_floor off of args --
     train_parser and train_candidates_parser both define all of these with
     the same names.
 
@@ -737,13 +738,19 @@ def fit_model_from_candidates(candidates, args):
     if args.min_match_states >= MAX_STATES:
         raise ValueError(f"--min-match-states ({args.min_match_states}) must be less than "
                           f"MAX_STATES ({MAX_STATES}), or the sweep has no state counts left to try")
-    lengths = [len(embedding) for embedding, _, _ in candidates]
-    mean_len, median_len, max_len = float(np.mean(lengths)), float(np.median(lengths)), int(np.max(lengths))
-    print(f"candidate lengths (frames): mean={mean_len:.1f} median={median_len:.1f} max={max_len}")
+    filtered, construction, medoid_ids = dtw_filter_candidates(candidates, args)
+    hmm, n_states, n_models, best, flank_dwell_frames = fit_filtered_candidates(
+        candidates, filtered, construction, medoid_ids, args)
+    return hmm, n_states, n_models, best, flank_dwell_frames, len(filtered)
 
-    flank_dwell_frames = args.flank_dwell_frames if args.flank_dwell_frames is not None else mean_len
-    print(f"flank dwell target: {flank_dwell_frames:.1f} frames (flank_alpha={args.flank_alpha})")
 
+def dtw_filter_candidates(candidates, args):
+    """
+    The DTW hierarchical k-medoid filter of fit_model_from_candidates():
+    (filtered medoids, construction for make_hmm() or None, medoid candidate
+    indices). Split out so one filter result can be fit several ways (its
+    k-medoids seed is std::random_device, so a rerun picks other medoids).
+    """
     print("==========================================")
     print("DTW hierarchical k-medoid filtering        ")
     print("==========================================")
@@ -760,6 +767,8 @@ def fit_model_from_candidates(candidates, args):
         return_ids=True,
         max_candidates=args.dtw_max_candidates or None,
         seed=args.dtw_seed,
+        rel_band=args.dtw_rel_band,
+        length_penalty=args.dtw_length_penalty,
     )
     construction = None
     medoid_ids = filtered[-1]
@@ -778,34 +787,53 @@ def fit_model_from_candidates(candidates, args):
         filtered = filtered[0]
     print(f"DTW medoid filter: {len(candidates)} candidates -> {len(filtered)} medoids "
           f"(restarts={args.dtw_restarts}, tolerance={args.dtw_density_tolerance}, "
-          f"norm={args.dtw_norm}, zscore={args.dtw_zscore})")
-    n_filtered = len(filtered)
+          f"norm={args.dtw_norm}, zscore={args.dtw_zscore}, rel_band={args.dtw_rel_band}, "
+          f"length_penalty={args.dtw_length_penalty})")
+    return filtered, construction, medoid_ids
 
+
+def fit_filtered_candidates(candidates, filtered, construction, medoid_ids, args):
+    """
+    The BIC sweep + make_hmm() of fit_model_from_candidates() on a
+    dtw_filter_candidates() result. Returns (hmm, n_states, n_models, best,
+    flank_dwell_frames).
+    """
+    lengths = [len(embedding) for embedding, _, _ in candidates]
+    mean_len, median_len, max_len = float(np.mean(lengths)), float(np.median(lengths)), int(np.max(lengths))
+    print(f"candidate lengths (frames): mean={mean_len:.1f} median={median_len:.1f} max={max_len}")
+
+    flank_dwell_frames = args.flank_dwell_frames if args.flank_dwell_frames is not None else mean_len
+    print(f"flank dwell target: {flank_dwell_frames:.1f} frames (flank_alpha={args.flank_alpha})")
+
+    n_filtered = len(filtered)
     print("==========================================")
     print("Parameter sweep HMM                        ")
     print("==========================================")
     print(f"n_match_states sweep floor: {args.min_match_states} (default {MIN_STATES}) -- "
-          f"BIC picks the best of [{args.min_match_states}, {MAX_STATES})")
+          f"BIC picks the best of [{args.min_match_states}, {MAX_STATES}); var_floor={args.var_floor}")
     if args.all_medoids:
         print(f"all_medoids: every one of {n_filtered} filtered candidates becomes a sub-model (--max-match ignored)")
         results = sweep_all_medoids(filtered, min_match_states=args.min_match_states,
                                      flank_dwell_frames=flank_dwell_frames, flank_alpha=args.flank_alpha,
-                                     require_full_match=args.require_full_match, construction=construction)
+                                     require_full_match=args.require_full_match, construction=construction,
+                                     var_floor=args.var_floor)
     else:
         print(f"max_match={args.max_match} (cost scales ~O(max_match * candidates^2) per n_match_states value)")
         results = sweep(filtered, max_match=args.max_match, min_match_states=args.min_match_states,
                          flank_dwell_frames=flank_dwell_frames, flank_alpha=args.flank_alpha,
-                         require_full_match=args.require_full_match, construction=construction)
+                         require_full_match=args.require_full_match, construction=construction,
+                         var_floor=args.var_floor)
     best = min(results, key=lambda r: r["bic"])
     best["medoid_ids"] = medoid_ids  # for train-candidates' candidate_medoids.csv
     hmm, n_states = make_hmm(best["exemplar_embeddings"], best["exemplar_classifications"], best["n_match_states"],
                               flank_dwell_frames=flank_dwell_frames, flank_alpha=args.flank_alpha,
                               members=best["exemplar_members"], variance=args.variance,
-                              max_members=args.max_members, shrinkage=args.shrinkage)
+                              max_members=args.max_members, shrinkage=args.shrinkage,
+                              var_floor=args.var_floor)
     n_models = len(hmm.pdf)
     print(f"selected n_match_states={best['n_match_states']}, n_sub_models={best['n_sub_models']}, BIC={best['bic']:.1f}")
 
-    return hmm, n_states, n_models, best, flank_dwell_frames, n_filtered
+    return hmm, n_states, n_models, best, flank_dwell_frames
 
 
 def score_candidates(candidates, hmm, n_states, n_models, best, n_filtered, output_path, args, dt):
@@ -924,7 +952,8 @@ def run_train(args):
     print("==========================================")
     print("Sub-model audio export                     ")
     print("==========================================")
-    write_submodel_audio(args.wav_path, spans, submodel_ids, n_models, output_path)
+    write_submodel_audio(args.wav_path, spans, submodel_ids, n_models, output_path,
+                         band=embedding_band(args.embedding_model))
 
     if not model_was_cached:
         model_record = {
@@ -943,6 +972,7 @@ def run_train(args):
             "variance": args.variance,
             "flank_dwell_frames": flank_dwell_frames,
             "flank_alpha": args.flank_alpha,
+            "var_floor": args.var_floor,
             "run": dt,
         }
         with open(model_path, "wb") as f:
@@ -1178,7 +1208,7 @@ def find_in_file(wav_path, output_path, hmm, n_states, n_models, embedding_model
     if segments:
         write_submodel_audio(wav_path, hit_spans, hit_submodel_ids, n_models, output_path,
                               suffix="_hits", gap_seconds=hit_gap_seconds,
-                              target_sample_rate=sample_rate)
+                              target_sample_rate=sample_rate, band=embedding_band(embedding_model))
     else:
         print("  no hits, nothing to export")
 
@@ -1198,6 +1228,8 @@ def run_find(args):
           f"(n_match_states={model_record['n_match_states']}, n_sub_models={model_record['n_sub_models']})")
 
     apply_search_transitions(hmm, args.repeat_prob, args.gap_dwell_frames)
+    # the noise model gets the floor the motif states were trained with
+    var_floor = args.var_floor if args.var_floor is not None else model_record.get("var_floor", VAR_FLOOR)
 
     # Resample search + noise audio to whatever rate this model was trained
     # at, recorded by `train` next to the model. Nothing else resamples, so
@@ -1232,7 +1264,7 @@ def run_find(args):
         print("==========================================")
         noise_pdf = build_noise_model(Path(args.noise_wav), output_path, embedding_model,
                                        n_components=args.noise_components, bayesian=args.noise_bayesian,
-                                       var_scale=args.noise_var_scale, verbose=args.verbose,
+                                       var_floor=var_floor, var_scale=args.noise_var_scale, verbose=args.verbose,
                                        target_sample_rate=target_sample_rate)
 
     if wav_path.is_dir():
@@ -1481,6 +1513,7 @@ def run_train_candidates(args):
         "variance": args.variance,
         "flank_dwell_frames": flank_dwell_frames,
         "flank_alpha": args.flank_alpha,
+        "var_floor": args.var_floor,
         "run": dt,
     }
     with open(model_path, "wb") as f:
@@ -1509,7 +1542,9 @@ if __name__ == "__main__":
     train_parser.add_argument("--variance", choices=VARIANCE_MODES, default="medoid", help="how sub-model emissions are estimated (see make_hmm()): 'medoid' (default) from each DTW-filter medoid alone; 'shared' keeps the medoid's states and means but gives every state of every sub-model one diagonal variance pooled from all leaf-cluster members aligned to their medoid; 'cluster' estimates each state's mean and variance from its medoid plus its --max-members nearest cluster members, shrunk towards the medoid mean / shared variance by --shrinkage pseudo-frames. Both pooled modes also pool the members' alignments into each sub-model's dwell/entry transitions.")
     train_parser.add_argument("--max-members", type=int, default=None, help="--variance shared/cluster: at most this many cluster members (nearest to the medoid by DTW first) per sub-model. Default 5 for cluster, so large clusters can't pull in other clusters' examples (on a held-out test this kept misassignments to the largest clusters at the medoid model's rate while raising own-cluster decoding; 20 gains more but roughly doubles that pull); default 50 for shared, enough frames for the one pooled variance without shipping the whole candidate pool to every sweep worker")
     train_parser.add_argument("--shrinkage", type=float, default=10.0, help="--variance cluster only: pseudo-frames pulling each state's mean towards its medoid's and its variance towards the shared variance, so states with few member frames stay close to the medoid (default 10)")
-    train_parser.add_argument("--dtw-warping-band", type=int, default=5, help="Sakoe-Chiba warping band for DTW distance")
+    train_parser.add_argument("--dtw-warping-band", type=int, default=2, help="Sakoe-Chiba warping band for DTW distance (frames) -- default 2, the best k-medoids setting for the rate1 embeddings in analysis_notebooks/DtwKmedoidsLoopRateEval.ipynb")
+    train_parser.add_argument("--dtw-rel-band", type=float, default=0.0, help="> 0: the DTW band follows the (0,0)-(n,m) diagonal and is this fraction of the longer sequence wide (at least --dtw-warping-band), instead of a band around i == j widened to the length difference, which lets a longer whistle's extra loops match cheaply. 0 (default) keeps the original band")
+    train_parser.add_argument("--dtw-length-penalty", type=float, default=0.0, help="add this times |log(n/m)| to every DTW distance, so a length ratio costs something on its own (0 = off, the default)")
     train_parser.add_argument("--dtw-epochs", type=int, default=20, help="max k-medoids refinement epochs per split")
     train_parser.add_argument("--dtw-restarts", type=int, default=10, help="random (anchor, sample) restarts tried per k-medoids split, keeping the densest -- more restarts cost more but rarely hurt quality, since a single random split only has roughly a coin-flip's chance of beating its parent's density on real DTW distances")
     train_parser.add_argument("--dtw-density-tolerance", type=float, default=0.05, help="fractional slack below the parent's density a child may still have and keep splitting (0.05 = up to 5%% less dense than its parent still counts as an improvement) -- higher keeps more, finer medoids; 0 requires a child to be strictly denser than its parent")
@@ -1523,6 +1558,7 @@ if __name__ == "__main__":
     train_parser.add_argument("--verbose", action="store_true", help="log progress while embedding candidates and while decoding the full candidate pool against the final model")
     train_parser.add_argument("--flank-dwell-frames", type=float, default=None, help="target expected N/C flank dwell length in frames -- default: mean candidate length (printed at startup), since candidates carry little/no real NOISE for nn/cc to learn from otherwise")
     train_parser.add_argument("--flank-alpha", type=float, default=500.0, help="pseudocount weight for the flank dwell prior -- higher pulls closer to --flank-dwell-frames, lower lets any real observed NOISE counts matter more")
+    train_parser.add_argument("--var-floor", type=float, default=VAR_FLOOR, help=f"lower bound on every state variance of the sub-models (compress()/make_hmm()) -- default {VAR_FLOOR}. Set it relative to the embedding scale: the Gemma models' embeddings are unit length, so their per-dimension variance is far below the default. Recorded in the model so find floors its noise model the same way")
     train_parser.add_argument("--require-full-match", action="store_true", help="disallow partial matches everywhere train decodes: the BIC sweep's per-candidate trial scoring, the final full-candidate-pool scoring pass (metrics.csv/well_fit/submodel_assignments.csv), all of it. Same meaning as find's --require-full-match (see there) -- a submodel's match-state chain must run true start to true end, no entering/exiting at an interior state. Off by default. Set this to the same value you'll pass to find, so model selection and quality metrics are computed the way the model will actually be decoded, instead of picking/scoring under lenient partial-match rules and then deploying under a stricter one.")
 
     find_parser = subparsers.add_parser("find", help="search a fitted model's motifs in a (potentially large) recording")
@@ -1539,6 +1575,7 @@ if __name__ == "__main__":
     find_parser.add_argument("--noise-var-scale", type=float, default=1.0, help="multiply every fitted noise-model covariance (after the var_floor clamp) by this factor. >1 widens the noise Gaussians so background scores competitively against match states over a larger region of embedding space -- a quick way to fight motif segments bleeding into noise without collecting more/broader --noise-wav recordings. Too high starts eating real motif frames into background instead. Default 1.0 (no change). Ignored if --noise-wav isn't set.")
     find_parser.add_argument("--hit-gap-seconds", type=float, default=0.5, help="digital silence (in seconds) inserted between consecutive hits when concatenating each submodel_<n>_hits.wav clip, so occurrence boundaries are audible/visible in a waveform view instead of every hit running seamlessly into the next. 0 disables the gap (old back-to-back behavior).")
     find_parser.add_argument("--resample-hz", type=int, default=None, help=f"resample search and --noise-wav audio to this rate before embedding. Normally you don't pass this: the rate is read from {TRAINING_METADATA_NAME} next to the model, written by `train`, so it matches whatever that model was trained on. Nothing else in the pipeline resamples -- process() hands raw native-rate samples to the Whisper feature extractor while declaring CONFIG['sampling_rate'] -- so searching audio at a rate the model wasn't trained on silently shifts it in pitch/time and degrades every match. Use this only to override the sidecar, or for a model that predates it.")
+    find_parser.add_argument("--var-floor", type=float, default=None, help="lower bound on every --noise-wav noise-model variance. Normally omitted: the floor the model was trained with (train's --var-floor, else 0.1), so motif and background states are floored the same way")
     find_parser.add_argument("--require-full-match", action="store_true", help="disallow partial matches: by default a submodel's match-state chain can be entered or exited at any interior state (e.g. matching only the middle of a motif, skipping its start and/or end), because every match state has some trained probability of being a direct entry/exit point from B/to E. With this flag, a match must run the complete chain, true first state to true last state -- no skipping in or out. Self-transitions (dwelling on one state) are unaffected either way, since that's time-stretching an aligned position, not skipping past it. Forwards to phmm.viterbi()'s require_full_match.")
 
     embed_parser = subparsers.add_parser("embed", help="embed a file (or directory of files) and cache the result -- find's first step, factored out so it can run with no model yet")
@@ -1565,7 +1602,9 @@ if __name__ == "__main__":
     train_candidates_parser.add_argument("--variance", choices=VARIANCE_MODES, default="medoid", help="how sub-model emissions are estimated (see make_hmm()): 'medoid' (default) from each DTW-filter medoid alone; 'shared' keeps the medoid's states and means but gives every state of every sub-model one diagonal variance pooled from all leaf-cluster members aligned to their medoid; 'cluster' estimates each state's mean and variance from its medoid plus its --max-members nearest cluster members, shrunk towards the medoid mean / shared variance by --shrinkage pseudo-frames. Both pooled modes also pool the members' alignments into each sub-model's dwell/entry transitions.")
     train_candidates_parser.add_argument("--max-members", type=int, default=None, help="--variance shared/cluster: at most this many cluster members (nearest to the medoid by DTW first) per sub-model. Default 5 for cluster, so large clusters can't pull in other clusters' examples (on a held-out test this kept misassignments to the largest clusters at the medoid model's rate while raising own-cluster decoding; 20 gains more but roughly doubles that pull); default 50 for shared, enough frames for the one pooled variance without shipping the whole candidate pool to every sweep worker")
     train_candidates_parser.add_argument("--shrinkage", type=float, default=10.0, help="--variance cluster only: pseudo-frames pulling each state's mean towards its medoid's and its variance towards the shared variance, so states with few member frames stay close to the medoid (default 10)")
-    train_candidates_parser.add_argument("--dtw-warping-band", type=int, default=5, help="Sakoe-Chiba warping band for DTW distance")
+    train_candidates_parser.add_argument("--dtw-warping-band", type=int, default=2, help="Sakoe-Chiba warping band for DTW distance (frames) -- default 2, the best k-medoids setting for the rate1 embeddings in analysis_notebooks/DtwKmedoidsLoopRateEval.ipynb")
+    train_candidates_parser.add_argument("--dtw-rel-band", type=float, default=0.0, help="> 0: the DTW band follows the (0,0)-(n,m) diagonal and is this fraction of the longer sequence wide (at least --dtw-warping-band), instead of a band around i == j widened to the length difference, which lets a longer whistle's extra loops match cheaply. 0 (default) keeps the original band")
+    train_candidates_parser.add_argument("--dtw-length-penalty", type=float, default=0.0, help="add this times |log(n/m)| to every DTW distance, so a length ratio costs something on its own (0 = off, the default)")
     train_candidates_parser.add_argument("--dtw-epochs", type=int, default=20, help="max k-medoids refinement epochs per split")
     train_candidates_parser.add_argument("--dtw-restarts", type=int, default=10, help="random (anchor, sample) restarts tried per k-medoids split, keeping the densest -- more restarts cost more but rarely hurt quality, since a single random split only has roughly a coin-flip's chance of beating its parent's density on real DTW distances")
     train_candidates_parser.add_argument("--dtw-density-tolerance", type=float, default=0.05, help="fractional slack below the parent's density a child may still have and keep splitting (0.05 = up to 5%% less dense than its parent still counts as an improvement) -- higher keeps more, finer medoids; 0 requires a child to be strictly denser than its parent")
@@ -1579,6 +1618,7 @@ if __name__ == "__main__":
     train_candidates_parser.add_argument("--verbose", action="store_true", help="log progress while decoding the full candidate pool against the final model")
     train_candidates_parser.add_argument("--flank-dwell-frames", type=float, default=None, help="target expected N/C flank dwell length in frames -- default: mean candidate length (printed at startup)")
     train_candidates_parser.add_argument("--flank-alpha", type=float, default=500.0, help="pseudocount weight for the flank dwell prior")
+    train_candidates_parser.add_argument("--var-floor", type=float, default=VAR_FLOOR, help=f"lower bound on every state variance of the sub-models (compress()/make_hmm()) -- default {VAR_FLOOR}. Set it relative to the embedding scale: the Gemma models' embeddings are unit length, so their per-dimension variance is far below the default. Recorded in the model so find floors its noise model the same way")
     train_candidates_parser.add_argument("--require-full-match", action="store_true", help="disallow partial matches everywhere this decodes -- see train's --require-full-match")
 
     args = parser.parse_args()

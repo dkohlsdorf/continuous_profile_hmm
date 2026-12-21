@@ -159,7 +159,7 @@ def estimate_transitions(alignments, n_match_states,
 
 
 VARIANCE_MODES = ('medoid', 'shared', 'cluster')
-VAR_FLOOR = 0.1   # same floor compress() applies
+VAR_FLOOR = 0.1   # default floor on every state variance (compress(), _pool_members()); --var-floor
 # members pooled per sub-model (nearest to the medoid first) when max_members is None:
 # 'cluster' keeps few so large clusters can't pull in other clusters' examples;
 # 'shared' only needs enough frames for one pooled variance vector
@@ -211,7 +211,7 @@ def align_to_states(frames, means, variances):
     return np.array(states[::-1])
 
 
-def _pool_members(compressed, members, variance, max_members, shrinkage):
+def _pool_members(compressed, members, variance, max_members, shrinkage, var_floor=VAR_FLOOR):
     """
     Align every cluster member to its medoid's states and re-estimate the
     emissions from all of them (see make_hmm()). Returns the new
@@ -240,7 +240,7 @@ def _pool_members(compressed, members, variance, max_members, shrinkage):
         for k, x in enumerate(state_frames):
             sq_sum = sq_sum + ((x - np.asarray(mu[k])) ** 2).sum(axis=0)
             n_frames += len(x)
-    shared_var = np.maximum(sq_sum / max(1, n_frames), VAR_FLOOR)
+    shared_var = np.maximum(sq_sum / max(1, n_frames), var_floor)
 
     emissions = []
     for (mu, _, _, _, _), (state_frames, _) in zip(compressed, per_model):
@@ -254,14 +254,14 @@ def _pool_members(compressed, members, variance, max_members, shrinkage):
             mean = (x.sum(axis=0) + shrinkage * np.asarray(mu[k])) / (n + shrinkage)
             leaf_var = ((x - mean) ** 2).mean(axis=0) if n else shared_var
             means.append(mean)
-            variances.append(np.maximum((n * leaf_var + shrinkage * shared_var) / (n + shrinkage), VAR_FLOOR))
+            variances.append(np.maximum((n * leaf_var + shrinkage * shared_var) / (n + shrinkage), var_floor))
         emissions.append((means, variances))
     return emissions, [paths for _, paths in per_model]
 
 
 def make_hmm(sequences, classifications_list, max_switchpoints=12,
              flank_dwell_frames=None, flank_alpha=500.0,
-             members=None, variance='medoid', max_members=None, shrinkage=10.0):
+             members=None, variance='medoid', max_members=None, shrinkage=10.0, var_floor=VAR_FLOOR):
     """
     Build one ProfileHMM with a shared flank (N/B/E/C/J) and one
     match-state sub-HMM per input sequence -- pdf[n] is sequence n's own
@@ -294,6 +294,8 @@ def make_hmm(sequences, classifications_list, max_switchpoints=12,
     re-estimation loop), and also pool the members' alignments into that
     sub-HMM's dwell (mm) and entry (b_to_hmm) estimates and the shared
     flank estimates.
+
+    var_floor: lower bound on every state variance.
     """
     if variance not in VARIANCE_MODES:
         raise ValueError(f"variance must be one of {VARIANCE_MODES}, got {variance!r}")
@@ -304,14 +306,14 @@ def make_hmm(sequences, classifications_list, max_switchpoints=12,
     for sequence, classifications in zip(sequences, classifications_list):
         profile    = distance_profile(sequence)
         points     = top_k_switchpoints(profile, max_switchpoints)
-        a, mu, std = compress(np.array(sequence), points)
+        a, mu, std = compress(np.array(sequence), points, var_floor=var_floor)
         path       = weave_path(a, classifications)
         compressed.append((mu, std, path, a, sequence))
 
     extra_paths = [[] for _ in compressed]
     if variance != 'medoid':
         members, max_members = cap_members(members, variance, max_members)
-        emissions, extra_paths = _pool_members(compressed, members, variance, max_members, shrinkage)
+        emissions, extra_paths = _pool_members(compressed, members, variance, max_members, shrinkage, var_floor)
         compressed = [(mu, std, path, a, sequence) for (mu, std), (_, _, path, a, sequence) in zip(emissions, compressed)]
 
     n_match_states = max(len(mu) for mu, _, _, _, _ in compressed) + 1  # +1 for M0 sentinel
@@ -362,7 +364,7 @@ def _zscore_stats(candidates, eps=1e-8):
 
 def filter_candidates_by_medoid(candidates, warping_band=5, epochs=20, restarts=10, tolerance=0.05,
                                 norm="path", zscore=False, return_members=False, return_ids=False,
-                                max_candidates=None, seed=0, assign_batch=2000):
+                                max_candidates=None, seed=0, assign_batch=2000, rel_band=0.0, length_penalty=0.0):
     """
     Cluster candidate motif regions by DTW distance (divisive hierarchical
     k-medoids -- see lib_phmm/hierarchical_kmedian_dtw.hpp) and keep only
@@ -384,7 +386,11 @@ def filter_candidates_by_medoid(candidates, warping_band=5, epochs=20, restarts=
     medoids -- so warping_band is in frames. norm picks how the summed DTW
     cost becomes a distance: "path" divides by warp-path length (default),
     "length" by n + m (fixed per pair, so it doesn't reward longer warp
-    paths), "none" keeps the raw sum.
+    paths), "none" keeps the raw sum. rel_band > 0 makes the band follow the
+    (0,0)-(n,m) diagonal, rel_band * max(n, m) frames wide, instead of
+    widening it to the length difference; length_penalty adds
+    length_penalty * |log(n/m)| to every distance (see dtw() in
+    hierarchical_kmedian_dtw.hpp). Both 0 keep the original DTW.
 
     zscore=True standardizes each embedding dimension by its mean/std over
     every frame in the pool before DTW, so the squared-Euclidean frame cost
@@ -420,7 +426,7 @@ def filter_candidates_by_medoid(candidates, warping_band=5, epochs=20, restarts=
               f"(max_candidates={max_candidates}, seed={seed})")
     else:
         sample = list(range(n))
-    dm = hkd.DistanceManager([prep(candidates[i][0]) for i in sample], warping_band, norm)
+    dm = hkd.DistanceManager([prep(candidates[i][0]) for i in sample], warping_band, norm, rel_band, length_penalty)
     if not return_members:
         medoid_ids = [sample[i] for i in dm.kmedoids([], epochs, restarts, tolerance)]
         medoids = [candidates[i] for i in medoid_ids]
@@ -443,7 +449,8 @@ def filter_candidates_by_medoid(candidates, warping_band=5, epochs=20, restarts=
               f"their nearest of {len(local_medoids)} medoids")
         for start in range(0, len(rest), assign_batch):
             batch = rest[start:start + assign_batch]
-            nearest, dists = hkd.nearest([prep(candidates[i][0]) for i in batch], medoid_seqs, warping_band, norm)
+            nearest, dists = hkd.nearest([prep(candidates[i][0]) for i in batch], medoid_seqs, warping_band, norm,
+                                         rel_band, length_penalty)
             for i, k, d in zip(batch, nearest, dists):
                 clusters[local_medoids[k]].append((d, i))
 
@@ -455,7 +462,7 @@ def filter_candidates_by_medoid(candidates, warping_band=5, epochs=20, restarts=
 
 def sweep_one_state_count(n_match_states, embeddings, max_match, dim, n_frames_total,
                            flank_dwell_frames=None, flank_alpha=500.0, require_full_match=False,
-                           members=None, variance='medoid', max_members=None, shrinkage=10.0):
+                           members=None, variance='medoid', max_members=None, shrinkage=10.0, var_floor=VAR_FLOOR):
     # members/variance/max_members/shrinkage: see make_hmm() -- members is
     # parallel to `embeddings` (each candidate's cluster)
     best_embeddings = []
@@ -477,7 +484,8 @@ def sweep_one_state_count(n_match_states, embeddings, max_match, dim, n_frames_t
             hmm, n_states = make_hmm(best_embeddings + [embedding], best_classifications + [classifications], n_match_states,
                                       flank_dwell_frames=flank_dwell_frames, flank_alpha=flank_alpha,
                                       members=None if members is None else best_members + [members[embedding_id]],
-                                      variance=variance, max_members=max_members, shrinkage=shrinkage)
+                                      variance=variance, max_members=max_members, shrinkage=shrinkage,
+                                      var_floor=var_floor)
             scores_norm, paths, raw_scores = decode_all(embeddings, hmm, require_full_match=require_full_match)
             total_fit = sum(scores_norm)
             if best_total < total_fit:
@@ -516,7 +524,8 @@ def sweep_one_state_count(n_match_states, embeddings, max_match, dim, n_frames_t
 
 def score_all_as_submodels(n_match_states, embeddings, dim, n_frames_total,
                             flank_dwell_frames=None, flank_alpha=500.0, require_full_match=False,
-                            members=None, variance='medoid', max_members=None, shrinkage=10.0):
+                            members=None, variance='medoid', max_members=None, shrinkage=10.0,
+                            var_floor=VAR_FLOOR):
     """
     Like sweep_one_state_count(), but skips the greedy exemplar
     selection entirely: every sequence in `embeddings` becomes its own
@@ -533,7 +542,8 @@ def score_all_as_submodels(n_match_states, embeddings, dim, n_frames_total,
 
     hmm, n_states = make_hmm(all_embeddings, all_classifications, n_match_states,
                               flank_dwell_frames=flank_dwell_frames, flank_alpha=flank_alpha,
-                              members=members, variance=variance, max_members=max_members, shrinkage=shrinkage)
+                              members=members, variance=variance, max_members=max_members, shrinkage=shrinkage,
+                              var_floor=var_floor)
     scores_norm, paths, raw_scores = decode_all(embeddings, hmm, require_full_match=require_full_match)
 
     n_sub_models = len(all_embeddings)

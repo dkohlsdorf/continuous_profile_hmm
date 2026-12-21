@@ -5,7 +5,7 @@ import torch.nn.functional as F
 
 from transformers import WhisperModel, WhisperProcessor
 from peft import get_peft_model, LoraConfig
-from lib_phmm.config import CONFIG, EMBEDDING_MODELS
+from lib_phmm.config import CONFIG, EMBEDDING_MODELS, embedding_band
 
 
 class WDPWhisperEmbModelV2(nn.Module):
@@ -210,8 +210,12 @@ def gemma_model(model_dir):
 
 def load_embedding_model(name):
     """(model, processor) for an EMBEDDING_MODELS key; processor is None for
-    Gemma models, which carry their own feature extractor."""
+    Gemma models, which carry their own feature extractor. model.band is the
+    (highpass_hz, lowpass_hz) filter its input audio needs (embedding_band())."""
     print(f"Embedding model: {name}")
     if name == "whisper":
-        return whisper_model_v2(model_file=EMBEDDING_MODELS[name]), whisper_processor()
-    return gemma_model(EMBEDDING_MODELS[name]), None
+        model, processor = whisper_model_v2(model_file=EMBEDDING_MODELS[name]), whisper_processor()
+    else:
+        model, processor = gemma_model(EMBEDDING_MODELS[name]), None
+    model.band = embedding_band(name)
+    return model, processor

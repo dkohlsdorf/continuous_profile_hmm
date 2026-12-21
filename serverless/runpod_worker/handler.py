@@ -148,6 +148,16 @@ Extend mode:
         "dtw_zscore": False,        # optional, default False -- True
                                     # z-scores each embedding dimension
                                     # across the pool before DTW filtering.
+        "dtw_warping_band": 2,      # optional, default: train-candidates'
+                                    # own CLI default (2).
+        "dtw_rel_band": 0.0,        # optional, default 0 (original DTW band) --
+                                    # > 0: band along the (0,0)-(n,m) diagonal,
+                                    # this fraction of the longer candidate wide.
+        "dtw_length_penalty": 0.0,  # optional, default 0 -- adds this times
+                                    # |log(n/m)| to every DTW distance.
+        "var_floor": 0.1,           # optional, default: train-candidates' own
+                                    # (0.1) -- floor on every state variance;
+                                    # find floors its noise model the same way.
         "min_match_states": 3       # optional, default: train-candidates'
                                     # own CLI default (MIN_STATES=3) -- floor
                                     # for the BIC n_match_states sweep. With
@@ -1037,7 +1047,8 @@ SUBMODEL_CONSTRUCTION_MODES = {
 
 def run_train_candidates(candidates_path, output_path, sample_rate, embedding_model, all_medoids=True,
                           dtw_restarts=None, dtw_density_tolerance=None, min_match_states=None,
-                          dtw_norm=None, dtw_zscore=False, variance='medoid', dtw_max_candidates=None):
+                          dtw_norm=None, dtw_zscore=False, variance='medoid', dtw_max_candidates=None,
+                          dtw_warping_band=None, dtw_rel_band=None, dtw_length_penalty=None, var_floor=None):
     """
     motif_discovery.py train-candidates -- fit a new model directly from a
     candidates.pkl. all_medoids defaults on here (unlike train-candidates'
@@ -1066,6 +1077,10 @@ def run_train_candidates(candidates_path, output_path, sample_rate, embedding_mo
 
     variance forwards to train-candidates' --variance ('medoid', 'shared'
     or 'cluster', see SUBMODEL_CONSTRUCTION_MODES); 'medoid' omits the flag.
+
+    dtw_warping_band/dtw_rel_band/dtw_length_penalty/var_floor forward to
+    --dtw-warping-band/--dtw-rel-band/--dtw-length-penalty/--var-floor; None
+    omits the flag. find takes the floor from the trained model.
     """
     cmd = [
         'python', '-u', MOTIF_DISCOVERY_SCRIPT, 'train-candidates',
@@ -1091,6 +1106,10 @@ def run_train_candidates(candidates_path, output_path, sample_rate, embedding_mo
         cmd += ['--dtw-max-candidates', str(dtw_max_candidates)]
     if variance != 'medoid':
         cmd += ['--variance', variance]
+    for flag, value in [('--dtw-warping-band', dtw_warping_band), ('--dtw-rel-band', dtw_rel_band),
+                        ('--dtw-length-penalty', dtw_length_penalty), ('--var-floor', var_floor)]:
+        if value is not None:
+            cmd += [flag, str(value)]
     _stream_subprocess(cmd, 'train-candidates')
 
 
@@ -1406,6 +1425,11 @@ def handle_extend(job_input):
     dtw_zscore = bool(job_input.get('dtw_zscore', False))
     dtw_max_candidates = job_input.get('dtw_max_candidates')
     dtw_max_candidates = int(dtw_max_candidates) if dtw_max_candidates is not None else None
+    dtw_warping_band = job_input.get('dtw_warping_band')
+    dtw_warping_band = int(dtw_warping_band) if dtw_warping_band is not None else None
+    dtw_rel_band, dtw_length_penalty, var_floor = (
+        float(job_input[k]) if job_input.get(k) is not None else None
+        for k in ('dtw_rel_band', 'dtw_length_penalty', 'var_floor'))
     submodel_construction = job_input.get('submodel_construction', 'medoid')
     if submodel_construction not in SUBMODEL_CONSTRUCTION_MODES:
         return {"error": f"submodel_construction must be one of {sorted(SUBMODEL_CONSTRUCTION_MODES)}, "
@@ -1596,7 +1620,9 @@ def handle_extend(job_input):
                                       dtw_restarts=dtw_restarts, dtw_density_tolerance=dtw_density_tolerance,
                                       min_match_states=min_match_states, dtw_norm=dtw_norm,
                                       dtw_zscore=dtw_zscore, variance=variance,
-                                      dtw_max_candidates=dtw_max_candidates)
+                                      dtw_max_candidates=dtw_max_candidates,
+                                      dtw_warping_band=dtw_warping_band, dtw_rel_band=dtw_rel_band,
+                                      dtw_length_penalty=dtw_length_penalty, var_floor=var_floor)
 
                 model_local = os.path.join(train_output, EXTEND_MODEL_NAME)
                 metadata_local = os.path.join(train_output, EXTEND_TRAINING_METADATA_NAME)
