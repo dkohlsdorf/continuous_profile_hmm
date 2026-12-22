@@ -499,15 +499,15 @@ def get_drive_service():
     )
 
 
-AUDIO_EXTENSIONS = ('.wav', '.m4a')
+AUDIO_EXTENSIONS = ('.wav', '.m4a', '.mp4')
 
 
 def list_audio_files(service, folder_id):
     """
-    List (not download) every WAV/M4A file in a Google Drive folder --
-    m4a is fine as input since convert_to_mono_first_channel()'s ffmpeg
-    step reads whatever container/codec the source is and always writes
-    a wav out, regardless of what came in.
+    List (not download) every WAV/M4A/MP4 file in a Google Drive folder --
+    m4a and mp4 video are fine as input since convert_to_mono_first_channel()'s
+    ffmpeg step reads whatever container/codec the source is, drops any video
+    stream and always writes a wav out, regardless of what came in.
 
     Split out from downloading so the caller can process (download, find,
     upload, delete) one file at a time instead of pulling the whole folder
@@ -517,7 +517,7 @@ def list_audio_files(service, folder_id):
     query = (
         f"'{folder_id}' in parents and "
         f"(mimeType='audio/wav' or mimeType='audio/x-wav' or "
-        f"mimeType='audio/mp4' or mimeType='audio/x-m4a' or mimeType='audio/m4a' or "
+        f"mimeType='audio/mp4' or mimeType='audio/x-m4a' or mimeType='audio/m4a' or mimeType='video/mp4' or "
         f"{name_clauses}) and trashed=false"
     )
     files, page_token = [], None
@@ -712,7 +712,8 @@ def convert_to_mono_first_channel(input_path, output_path):
     """
     ffmpeg: take only the first channel (not an averaged downmix) as a mono
     wav -- pan=mono|c0=c0 selects input channel 0 explicitly, unlike -ac 1
-    which mixes every channel together.
+    which mixes every channel together. -vn drops the video stream of an
+    mp4 recording, so only its audio is decoded.
 
     Deliberately does NOT resample: find does that itself, to whatever rate
     the model records as its training rate (training_metadata.json next to
@@ -721,6 +722,7 @@ def convert_to_mono_first_channel(input_path, output_path):
     cmd = [
         'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
         '-i', input_path,
+        '-vn',
         '-af', 'pan=mono|c0=c0',
         output_path,
     ]
@@ -779,12 +781,13 @@ def run_find(wav_path, output_path, model_path, noise_wav, noise_components, noi
 
 def encounter_from_filename(stem):
     """
-    "E1234_whatever" -> 1234 -- same convention as annotate.py's own key(),
-    duplicated (not imported) rather than shared, since annotate.py runs as
-    its own subprocess here, same as motif_discovery.py; handler.py never
-    imports either script's internals.
+    The PVL's ENC # is the recording's leading MMDDYYNN code as a number:
+    "07092502_EAGLE" -> 7092502, "11282003_MANTA" -> 11282003,
+    "07032001(BIMINI)_Manta" -> 7032001. A legacy "E1234_whatever" stem
+    still gives 1234.
     """
-    return int(stem.split('_')[0][1:])
+    code = stem[1:] if stem[0] in 'Ee' else stem
+    return int(code.split('_')[0][:8])
 
 
 def run_annotate(output_path, pvl_path, encounter, file_id=None):
@@ -1315,6 +1318,7 @@ def process_one_file(service, file_info, run_output_folder_id, embedding_model, 
         mono_path = os.path.join(work_dir, 'mono.wav')
         print(f"  Converting to mono (first channel): {name}")
         convert_to_mono_first_channel(raw_path, mono_path)
+        os.remove(raw_path)  # a source video can be several GB
 
         restore_noise_embeddings(output_path, embedding_model, service, embeddings_cache_folder_id)
 
@@ -1333,7 +1337,7 @@ def process_one_file(service, file_info, run_output_folder_id, embedding_model, 
                 encounter = encounter_from_filename(stem)
             except (ValueError, IndexError) as e:
                 print(f"  (annotation skipped: couldn't read an encounter number from '{name}' "
-                      f"-- expected \"E<number>_...\": {e})")
+                      f"-- expected \"MMDDYYNN_...\": {e})")
             else:
                 run_annotate(output_path, pvl_path, encounter, file_id=file_info['id'])
 
@@ -1513,7 +1517,7 @@ def handle_extend(job_input):
     # source folders all feed one shared candidates pool/model.
     parent_folder_for_output = output_gdrive_folder_id or gdrive_folder_ids[0]
 
-    print(f"\nListing WAV/M4A files in {len(gdrive_folder_ids)} Google Drive folder(s)...")
+    print(f"\nListing WAV/M4A/MP4 files in {len(gdrive_folder_ids)} Google Drive folder(s)...")
     files = []
     for folder_id in gdrive_folder_ids:
         folder_files = list_audio_files(service, folder_id)
@@ -1523,7 +1527,7 @@ def handle_extend(job_input):
             f['_source_folder_id'] = folder_id  # carried through to embedded[]'s pvl_file_id below
         files.extend(folder_files)
     if not files:
-        return {"error": "No WAV/M4A files found in the specified Google Drive folder(s)"}
+        return {"error": "No WAV/M4A/MP4 files found in the specified Google Drive folder(s)"}
     print(f"Found {len(files)} audio files total across {len(gdrive_folder_ids)} folder(s)")
     files, dropped = dedupe_by_stem(files, has_pvl=lambda f: bool(folder_to_pvl_id.get(f['_source_folder_id'])))
     _log_dedupe(files, dropped)
@@ -1597,6 +1601,7 @@ def handle_extend(job_input):
             download_file(service, file_info['id'], raw_path)
             print(f"  Converting to mono (first channel): {name}")
             convert_to_mono_first_channel(raw_path, mono_path)
+            os.remove(raw_path)  # a source video can be several GB
 
             if not embeddings_cached:
                 print(f"  Embedding: {name}")
@@ -1768,7 +1773,7 @@ def handle_extend(job_input):
                             encounter = encounter_from_filename(stem)
                         except (ValueError, IndexError) as err:
                             print(f"  (annotation skipped: couldn't read an encounter number from '{name}' "
-                                  f"-- expected \"E<number>_...\": {err})")
+                                  f"-- expected \"MMDDYYNN_...\": {err})")
                         else:
                             run_annotate(e["output_path"], pvl_path, encounter, file_id=e["file_info"]["id"])
                     file_output_folder_id = create_output_folder(service, run_output_folder_id, stem)
@@ -1876,10 +1881,10 @@ def handler(job):
         print("\nInitializing Google Drive connection...")
         service = get_drive_service()
 
-        print("\nListing WAV/M4A files in Google Drive folder...")
+        print("\nListing WAV/M4A/MP4 files in Google Drive folder...")
         files = list_audio_files(service, gdrive_folder_id)
         if not files:
-            return {"error": "No WAV/M4A files found in the specified Google Drive folder"}
+            return {"error": "No WAV/M4A/MP4 files found in the specified Google Drive folder"}
         print(f"Found {len(files)} audio files")
         files, dropped = dedupe_by_stem(files)
         _log_dedupe(files, dropped)
