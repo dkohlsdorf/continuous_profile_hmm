@@ -6,11 +6,11 @@
 #   db      create the D1 database if missing, write its id into wrangler.jsonc,
 #           load DATA_DIR/web.db (~150k writes: needs the paid Workers plan or two days)
 #   images  create the R2 bucket if missing, enable its public r2.dev URL, write it into
-#           wrangler.jsonc as IMAGE_BASE_URL, rclone-copy spectrograms/ + region_spectrograms/
+#           wrangler.jsonc as IMAGE_BASE_URL, rclone-sync spectrograms/ + region_spectrograms/ (deletes bucket files not in DATA_DIR)
 #   app     wrangler deploy
 #
 # Every step is idempotent: rerun `db` after a new prepdb.py, `images` after new
-# spectrograms (rclone skips files already uploaded), `app` after code changes.
+# spectrograms (rclone skips unchanged files and deletes ones no longer in DATA_DIR), `app` after code changes.
 #
 # Needs: `npx wrangler login` done once, rclone (brew install rclone) for `images`, and
 # for `images` an R2 API token (dashboard: R2 > Manage API tokens, Object Read & Write):
@@ -72,7 +72,7 @@ for step in $STEPS; do
       RCLONE_CONFIG_R2_ENDPOINT="https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com" \
       RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
     for dir in spectrograms region_spectrograms; do
-      rclone copy "$DATA_DIR/$dir" "r2:$BUCKET/$dir" --transfers 32 --progress
+      rclone sync "$DATA_DIR/$dir" "r2:$BUCKET/$dir" --transfers 32 --progress
     done
     ;;
   app)

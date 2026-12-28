@@ -49,7 +49,7 @@ The script runs these four steps and stops at the first one that fails:
 | step | script | output |
 |---|---|---|
 | 1 | `preprocessing.py` | `webui_preprocessing/` on Drive: `spectrograms/`, `region_spectrograms/`, `embeddings/`, `results.csv` |
-| 2 | `display_set.py --run-folder …` | `DATA_DIR/results.csv`, `DATA_DIR/results_display_set.csv` (top 15 hits by `mean_llr_score` per submodel with classification confidence > 0.8; submodels with < 5 such hits dropped), plus the display set's files in `DATA_DIR/{spectrograms,region_spectrograms,embeddings}/` |
+| 2 | `display_set.py --run-folder …` | `DATA_DIR/results.csv`, `DATA_DIR/results_display_set.csv` (top 15 hits by `mean_llr_score` per submodel with classification confidence > `TH_CLASS` (0: no cutoff); submodels with < 5 such hits dropped), plus the display set's files in `DATA_DIR/{spectrograms,region_spectrograms,embeddings}/` |
 | 3 | `greedy_seriation_prep.py` | `DATA_DIR/results_dtw.csv` (DTW between every pair of hits, ~1 GB) and `DATA_DIR/submodel_dtw.csv` (single / complete / average / medoid linkage between every pair of submodels). Takes ~35 min for ~5k hits. |
 | 4 | `prepdb.py` | `DATA_DIR/web.db` with tables `display_set` and `linkages` |
 
@@ -156,7 +156,7 @@ webui/app/scripts/deploy.sh db images     # after a new data run
 | step | what it does |
 |---|---|
 | `db` | creates the D1 database `dolphin-web` if missing, writes its id into `app/wrangler.jsonc`, loads `DATA_DIR/web.db` (`npm run db:remote`) |
-| `images` | creates the R2 bucket `dolphin-web-images` if missing, enables its public r2.dev URL, writes it into `app/wrangler.jsonc` as `IMAGE_BASE_URL`, uploads `spectrograms/` and `region_spectrograms/` with rclone (~4.8 GB; files already uploaded are skipped) |
+| `images` | creates the R2 bucket `dolphin-web-images` if missing, enables its public r2.dev URL, writes it into `app/wrangler.jsonc` as `IMAGE_BASE_URL`, mirrors `spectrograms/` and `region_spectrograms/` with `rclone sync` (~4.8 GB; unchanged files are skipped, files not in `DATA_DIR` are deleted from the bucket) |
 | `app` | `wrangler deploy`; prints the URL `https://dolphin-web.<subdomain>.workers.dev` |
 
 Every step can be rerun. Env: `DATA_DIR`, `DB_NAME` (default `dolphin-web`),
