@@ -105,6 +105,7 @@ COPY model/wdp_whisper_emb_model_L2.pt ./model/wdp_whisper_emb_model_L2.pt
 # EmbeddingGemma2 LoRA adapters + heads (lib_phmm.config.EMBEDDING_MODELS).
 COPY model/wdp-embeddinggemma2-decoder_extended_balanced_noiseaug ./model/wdp-embeddinggemma2-decoder_extended_balanced_noiseaug
 COPY model/wdp-embeddinggemma2-decoder_extended_balanced_noiseaug_hr ./model/wdp-embeddinggemma2-decoder_extended_balanced_noiseaug_hr
+COPY model/wdp-embeddinggemma2-hp1k_balanced_noisecam_fixes_rate1 ./model/wdp-embeddinggemma2-hp1k_balanced_noisecam_fixes_rate1
 
 # Trained L2 motif model + the --noise-wav recording, staged into
 # serverless/runpod_worker/assets/ (see .gitignore) since /motif/ is
@@ -112,6 +113,9 @@ COPY model/wdp-embeddinggemma2-decoder_extended_balanced_noiseaug_hr ./model/wdp
 # repo entirely -- re-copy both there to refresh.
 COPY serverless/runpod_worker/assets/phmm_l2.pkl ./motif/l2/phmm_l2.pkl
 COPY serverless/runpod_worker/assets/naive_noise.wav ./assets/naive_noise.wav
+# gemma_rate1's --noise-wav (handler.py's NOISE_WAVS): the camera noise
+# collection, ~/Documents/audio/train/noise_concat.wav.
+COPY serverless/runpod_worker/assets/noise_concat.wav ./assets/noise_concat.wav
 
 # L2's candidate embeddings (motif_discovery.py train's candidates.pkl
 # cache) -- the "extend" job mode's starting pool, grown with new candidates
@@ -132,6 +136,11 @@ COPY serverless/runpod_worker/assets/training_metadata.json ./motif/l2/training_
 # embedding model, which find reads to embed search audio the same way.
 COPY serverless/runpod_worker/assets/l2_gemma_noiseaug/ ./motif/l2_gemma_noiseaug/
 COPY serverless/runpod_worker/assets/l2_gemma_noiseaug_hr/ ./motif/l2_gemma_noiseaug_hr/
+# gemma_rate1's model comes from train-candidates on the L2 candidates plus
+# regions mined from the 30-year dev subset, with the settings tuned in
+# analysis_notebooks/ProfileHmmEndToEndTuning.ipynb (handler.py's
+# EMBEDDING_MODEL_JOB_DEFAULTS); candidates.pkl is that same pool.
+COPY serverless/runpod_worker/assets/l2_gemma_rate1/ ./motif/l2_gemma_rate1/
 
 # Code last: everything above is large and rarely changes, so a code-only
 # change rebuilds/pushes only these small layers instead of re-uploading

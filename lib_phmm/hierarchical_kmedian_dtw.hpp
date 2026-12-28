@@ -30,7 +30,16 @@ enum DtwNorm {
   DTW_NORM_LENGTH = 2  // divide by n + m (fixed per pair, path-independent)
 };
 
-inline double dtw(Mat &x, Mat &y, int warping_band, int norm = DTW_NORM_PATH) {
+// rel_band > 0 switches to a band that follows the straight line from (0, 0)
+// to (n, m) and is rel_band * max(n, m) frames wide on each side (at least
+// warping_band), instead of a band around i == j widened to |n - m|. The
+// widened band lets the extra loops of a longer whistle match a few frames of
+// the shorter one at little cost; along the slanted band a longer sequence is
+// stretched evenly onto the shorter one. length_penalty adds
+// length_penalty * |log(n / m)| to the normalized distance, so a length ratio
+// costs something on its own. Both 0 (the defaults) give the original DTW.
+inline double dtw(Mat &x, Mat &y, int warping_band, int norm = DTW_NORM_PATH,
+                  double rel_band = 0.0, double length_penalty = 0.0) {
   int n = x.size();
   int m = y.size();
 
@@ -40,20 +49,24 @@ inline double dtw(Mat &x, Mat &y, int warping_band, int norm = DTW_NORM_PATH) {
   Vec prev(m + 1, INFINITY), cur(m + 1, INFINITY);
   vector<int> prev_len(m + 1, 0), cur_len(m + 1, 0);
   prev[0] = 0.0;
+  int prev_lo = 0, prev_hi = 0;  // columns row i - 1 wrote; anything else is unreachable
 
+  bool slanted = rel_band > 0;
   int w = max(warping_band, abs(n - m));
+  if(slanted) {
+    w = max(warping_band, (int)ceil(rel_band * max(n, m)));
+    // the band moves by up to m / n columns per row: keep neighbouring rows connected
+    w = max(w, (int)ceil((double)max(n, m) / max(1, min(n, m))));
+  }
 
   for(int i = 1; i <= n; i++) {
-    int j_start = max(1, i - w);
-    int j_end = min(m, i + w);
-    // Reset the cells this row reads (j_start - 1 .. j_end) plus j_end + 1,
-    // which the next row reads as `up` but this row doesn't write -- they
-    // still hold row i - 2's values otherwise.
-    for(int j = j_start - 1; j <= min(m, j_end + 1); j++) cur[j] = INFINITY;
+    int centre = slanted ? (int)lround((double)i * m / n) : i;
+    int j_start = max(1, centre - w);
+    int j_end = min(m, centre + w);
     for(int j = j_start; j <= j_end; j++) {
-      double up   = prev[j];
-      double diag = prev[j - 1];
-      double left = cur[j - 1];
+      double up   = (j >= prev_lo && j <= prev_hi) ? prev[j] : INFINITY;
+      double diag = (j - 1 >= prev_lo && j - 1 <= prev_hi) ? prev[j - 1] : INFINITY;
+      double left = j > j_start ? cur[j - 1] : INFINITY;
 
       // same tie-break order as the old min3(up, diag, left)
       double best = up;
@@ -66,8 +79,10 @@ inline double dtw(Mat &x, Mat &y, int warping_band, int norm = DTW_NORM_PATH) {
     }
     swap(prev, cur);
     swap(prev_len, cur_len);
+    prev_lo = j_start;
+    prev_hi = j_end;
   }
-  double total = prev[m];
+  double total = prev_hi == m ? prev[m] : INFINITY;
   int path_len = prev_len[m];
 
   // DTW_NORM_PATH makes distances comparable across candidate regions of
@@ -75,9 +90,10 @@ inline double dtw(Mat &x, Mat &y, int warping_band, int norm = DTW_NORM_PATH) {
   // mean, and a longer path over cheap cells lowers the mean.
   // DTW_NORM_LENGTH divides by n + m instead, which is fixed per pair, so
   // the DP's optimum stays the optimum of the returned distance.
-  if(norm == DTW_NORM_NONE) return total;
-  if(norm == DTW_NORM_LENGTH) return total / (n + m);
-  return total / path_len;
+  double d = total / path_len;
+  if(norm == DTW_NORM_NONE) d = total;
+  if(norm == DTW_NORM_LENGTH) d = total / (n + m);
+  return d + length_penalty * fabs(log((double)n / m));
 }
 
 inline int instance_pair_hash(int i, int j, int n_instances) {
@@ -86,14 +102,15 @@ inline int instance_pair_hash(int i, int j, int n_instances) {
 
 class DistanceManagement {
 public:
-  DistanceManagement(Dataset *dataset, int warping_band, int norm = DTW_NORM_PATH)
-    :dataset(dataset), warping_band(warping_band), norm(norm) {
+  DistanceManagement(Dataset *dataset, int warping_band, int norm = DTW_NORM_PATH,
+                     double rel_band = 0.0, double length_penalty = 0.0)
+    :dataset(dataset), warping_band(warping_band), norm(norm), rel_band(rel_band), length_penalty(length_penalty) {
     store = Mat(dataset->size(), Vec(dataset->size(), INFINITY));
   }
 
   double distance(int i, int j) {
     if(isinf(store[i][j])) {
-      store[i][j] = dtw((*dataset)[i], (*dataset)[j], warping_band, norm);
+      store[i][j] = dtw((*dataset)[i], (*dataset)[j], warping_band, norm, rel_band, length_penalty);
       store[j][i] = store[i][j];
     }
     return store[i][j];
@@ -121,6 +138,8 @@ public:
 private:
   int warping_band;
   int norm;
+  double rel_band;
+  double length_penalty;
   Dataset *dataset;
   Mat store;
 };

@@ -28,7 +28,7 @@ from gdrive_helper import OUTPUT_FOLDER_NAME, SUBFOLDERS, download, find_child, 
 
 DATA_DIR = Path.home() / "Documents" / "dolphin_web_data"
 N_INSTANCES = 15
-TH_CLASS = 0.8
+TH_CLASS = 0  # gemma_rate1 hits already pass the tuned LLR thresholds; confidence stays a column for the app filter
 
 
 def make_display_set(df):

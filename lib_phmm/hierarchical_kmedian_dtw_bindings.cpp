@@ -39,8 +39,10 @@ static int parse_norm(const std::string &norm) {
 
 class DistanceManager {
 public:
-  DistanceManager(const std::vector<Array> &sequences, int warping_band, const std::string &norm)
-      : dataset(to_dataset(sequences)), impl(&this->dataset, warping_band, parse_norm(norm)) {}
+  DistanceManager(const std::vector<Array> &sequences, int warping_band, const std::string &norm,
+                  double rel_band, double length_penalty)
+      : dataset(to_dataset(sequences)),
+        impl(&this->dataset, warping_band, parse_norm(norm), rel_band, length_penalty) {}
 
   double distance(int i, int j) {
     return impl.distance(i, j);
@@ -92,7 +94,8 @@ private:
 // Threaded over queries; the GIL is released while the DTWs run.
 static std::pair<std::vector<int>, std::vector<double>> nearest(const std::vector<Array> &queries,
                                                                 const std::vector<Array> &medoids,
-                                                                int warping_band, const std::string &norm) {
+                                                                int warping_band, const std::string &norm,
+                                                                double rel_band, double length_penalty) {
   int norm_id = parse_norm(norm);
   Dataset q = to_dataset(queries), med = to_dataset(medoids);
   if (med.empty()) throw py::value_error("medoids must not be empty");
@@ -106,7 +109,7 @@ static std::pair<std::vector<int>, std::vector<double>> nearest(const std::vecto
       threads.emplace_back([&, t]() {
         for (size_t i = t; i < q.size(); i += n_threads) {
           for (size_t k = 0; k < med.size(); k++) {
-            double d = dtw(q[i], med[k], warping_band, norm_id);
+            double d = dtw(q[i], med[k], warping_band, norm_id, rel_band, length_penalty);
             if (d < best_dist[i]) { best_dist[i] = d; best[i] = (int)k; }
           }
         }
@@ -121,26 +124,29 @@ static std::pair<std::vector<int>, std::vector<double>> nearest(const std::vecto
 PYBIND11_MODULE(hierarchical_kmedian_dtw, m) {
   m.doc() = "Divisive hierarchical k-medoids clustering under DTW distance";
 
-  m.def("dtw", [](Mat x, Mat y, int warping_band, const std::string &norm) {
-          return dtw(x, y, warping_band, parse_norm(norm));
+  m.def("dtw", [](Mat x, Mat y, int warping_band, const std::string &norm, double rel_band, double length_penalty) {
+          return dtw(x, y, warping_band, parse_norm(norm), rel_band, length_penalty);
         },
         py::arg("x"), py::arg("y"), py::arg("warping_band"), py::arg("norm") = "path",
+        py::arg("rel_band") = 0.0, py::arg("length_penalty") = 0.0,
         "Sakoe-Chiba banded DTW distance between two sequences. norm: 'path' "
         "divides the summed cost by the warp-path length, 'length' by n + m, "
-        "'none' returns the summed cost.");
+        "'none' returns the summed cost. rel_band > 0: a band along the "
+        "(0,0)-(n,m) diagonal, rel_band * max(n, m) frames wide, instead of one "
+        "widened to |n - m|. length_penalty adds length_penalty * |log(n/m)|.");
 
   m.def("nearest", &nearest, py::arg("queries"), py::arg("medoids"), py::arg("warping_band"),
-        py::arg("norm") = "path",
+        py::arg("norm") = "path", py::arg("rel_band") = 0.0, py::arg("length_penalty") = 0.0,
         "For each query sequence ((frames, dims) array), the index of its "
         "DTW-nearest medoid and that distance, as (indices, distances). "
         "Runs on all hardware threads.");
 
   py::class_<DistanceManager>(m, "DistanceManager")
-    .def(py::init<const std::vector<Array> &, int, const std::string &>(), py::arg("dataset"), py::arg("warping_band"),
-         py::arg("norm") = "path",
+    .def(py::init<const std::vector<Array> &, int, const std::string &, double, double>(), py::arg("dataset"),
+         py::arg("warping_band"), py::arg("norm") = "path", py::arg("rel_band") = 0.0, py::arg("length_penalty") = 0.0,
          "dataset: list of (frames, dims) numpy arrays. "
          "Pairwise DTW distances are computed lazily and cached. "
-         "norm: 'path', 'length' or 'none' (see dtw()).")
+         "norm: 'path', 'length' or 'none'; rel_band, length_penalty: see dtw().")
     .def("distance", &DistanceManager::distance, py::arg("i"), py::arg("j"),
          "Cached DTW distance between dataset[i] and dataset[j].")
     .def("size", &DistanceManager::size)
