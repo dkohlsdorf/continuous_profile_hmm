@@ -111,7 +111,7 @@ def clean(df, ll_thresholds=None, drop_noise=True):
     )
     df['is_valid_string'] = df['shotlog::BEHdescription'].apply(is_valid_string)
     df = df[['Date', 'ENC #', 'shotlog::AC', 'shotlog::BEHdescription',
-             'shotlog::timecode', 'SPECIAL COMMENTS', 'duration_s', 'stem', 'audio_path', 'audio_file_id',
+             'shotlog::timecode', 'SPECIAL COMMENTS', 'duration_s', 'raw_cluster_start', 'stem', 'audio_path', 'audio_file_id',
              'is_valid_string']]
     return df
 
