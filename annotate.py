@@ -33,6 +33,7 @@ Column mapping (find -> PVL shotlog):
     mean_llr_score          -> SPECIAL COMMENTS
     start_time_s (as H:MM:SS, zero-padded to HH:MM:SS) -> shotlog::timecode
     stop_time_s - start_time_s                         -> duration_s
+    start_time_s (float seconds, unrounded)            -> raw_cluster_start
     the PVL row's own Date/ENC # (ffilled, so blank cells inherit the last
     seen value -- PVL shotlogs typically only stamp Date/ENC # on a
     sighting's first row) are copied onto every motif row for this
@@ -45,6 +46,10 @@ start_time_s/stop_time_s. shotlog::timecode alone was enough to place an
 event on a timeline, but not enough to know how much of the recording it
 actually covers (e.g. for clipping a tight spectrogram window around a
 hit downstream) -- duration_s is what that needs.
+
+raw_cluster_start is new too (motif rows only, NaN for PVL rows):
+shotlog::timecode truncates the hit's start to whole seconds, this keeps
+find's own start_time_s (start sample / embedding sample rate) as is.
 """
 import argparse
 import datetime
@@ -54,7 +59,7 @@ from pathlib import Path
 import pandas as pd
 
 PVL_SHEET_COLUMNS = ['Date', 'ENC #', 'shotlog::AC', 'shotlog::BEHdescription', 'shotlog::timecode', 'SPECIAL COMMENTS']
-PVL_COLUMNS = PVL_SHEET_COLUMNS + ['duration_s']
+PVL_COLUMNS = PVL_SHEET_COLUMNS + ['duration_s', 'raw_cluster_start']
 
 
 def key(folder_name):
@@ -81,6 +86,7 @@ def process_pvl(pvl_path):
     df['ENC #'] = filled['ENC #'].astype(int)
     df['shotlog::timecode'] = df['shotlog::timecode'].apply(fix_timecode)
     df['duration_s'] = float('nan')  # a PVL sighting is a point annotation, no span of its own
+    df['raw_cluster_start'] = float('nan')
     return df
 
 
@@ -128,6 +134,7 @@ def annotate_one(output_folder, pvl_path, encounter=None, file_id=None):
         lambda x: '0' + str(datetime.timedelta(seconds=int(x)))
     )
     motifs['duration_s'] = motifs['stop_time_s'] - motifs['start_time_s']
+    motifs['raw_cluster_start'] = motifs['start_time_s']
     motifs = motifs[PVL_COLUMNS]
 
     annotated = pd.concat([motifs, filtered])
